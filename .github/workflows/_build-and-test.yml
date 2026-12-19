@@ -1,0 +1,188 @@
+name: _build-and-test
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        description: Lab folder with app.py, requirements*.txt, Dockerfile, tests/
+        type: string
+        required: true
+      image-name:
+        description: Image name under ghcr.io/<owner>/
+        type: string
+        required: true
+      python-version:
+        description: Python for the tests and for the image's base
+        type: string
+        default: "3.12"
+      push:
+        description: Push the image to GHCR
+        type: boolean
+        default: false
+      run-qa:
+        description: Run the AQA suite against the pushed digest, then record it
+        type: boolean
+        default: false
+    outputs:
+      image:
+        description: Full image name, without tag
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        description: sha256 digest of the pushed image (empty when push is false)
+        value: ${{ jobs.build.outputs.digest }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles(format('{0}/requirements*.txt', inputs.context)) }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ inputs.python-version }}-
+
+      - name: Python and dependencies
+        uses: ./.github/actions/python-deps
+        with:
+          python-version: ${{ inputs.python-version }}
+          working-directory: ${{ inputs.context }}
+
+      - name: Unit tests
+        working-directory: ${{ inputs.context }}
+        run: python -m pytest tests -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Image name (GHCR wants lowercase)
+        id: name
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and push)
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          build-args: PYTHON_VERSION=${{ inputs.python-version }}
+          push: ${{ inputs.push }}
+          tags: |
+            ${{ steps.name.outputs.image }}:sha-${{ github.sha }}
+            ${{ steps.name.outputs.image }}:py${{ inputs.python-version }}
+          cache-from: type=gha,scope=lab-03-py${{ inputs.python-version }}
+          cache-to: type=gha,mode=max,scope=lab-03-py${{ inputs.python-version }}
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          PUSHED: ${{ inputs.push }}
+        run: |
+          {
+            echo "### ${IMAGE}"
+            echo "- pushed: ${PUSHED}"
+            echo "- digest: \`${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  qa:
+    needs: build
+    if: inputs.push && inputs.run-qa
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-partner
+            profile: ""
+          - name: partner
+            profile: partner
+    env:
+      QA_IMAGE: ${{ needs.build.outputs.image }}@${{ needs.build.outputs.digest }}
+      QA_PROFILE: ${{ matrix.profile }}
+      COMPOSE_PROFILES: ${{ matrix.profile }}
+      QA_BASE_URL: http://localhost:8080
+      COMPOSE_FILE: ${{ inputs.context }}/qa/compose.qa.yaml
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the published image
+        run: docker pull "$QA_IMAGE"
+
+      - name: Stack up
+        run: docker compose -f "$COMPOSE_FILE" up -d --wait
+
+      - name: Python for the suite
+        uses: ./.github/actions/python-deps
+        with:
+          python-version: ${{ inputs.python-version }}
+          working-directory: ${{ inputs.context }}
+
+      - name: QA suite
+        run: python -m pytest "${{ inputs.context }}/qa" -v --junitxml="qa-report-${{ matrix.name }}.xml"
+
+      - name: Stack logs
+        if: failure()
+        run: docker compose -f "$COMPOSE_FILE" logs
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-report-${{ matrix.name }}
+          path: qa-report-${{ matrix.name }}.xml
+
+      - name: Stack down
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" down -v
+
+  record:
+    needs: [build, qa]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Write and commit published.txt
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          FILE: ${{ inputs.context }}/published.txt
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          echo "$DIGEST" > "$FILE"
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$FILE"
+          if git diff --cached --quiet; then
+            echo "published.txt already holds $DIGEST"
+            exit 0
+          fi
+          git commit -m "lab-03: published ${DIGEST} [skip ci]"
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:${BRANCH}"
